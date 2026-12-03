@@ -1,0 +1,17 @@
+# ADC endpoints of the six PSI2 channels read by channel_linear for the
+# left Ruiyan hand, measured on one glove (the thumb channels on 2026-10-14).
+# min is the relaxed reading and max the fully flexed reading.
+# Re-measure them for a different glove.
+master_hand:
+  left_hand_limits:
+    thumb:
+      - {name: tip, min: 996.0, max: 1983.0}
+      - {name: rotate, min: 2878.0, max: 2545.0}
+    index:
+      - {name: back, min: 3041, max: 1071}
+    middle:
+      - {name: back, min: 3035, max: 1024}
+    ring:
+      - {name: back, min: 3039, max: 970}
+    pinky:
+      - {name: back, min: 3041, max: 997}

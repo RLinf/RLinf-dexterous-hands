@@ -62,6 +62,7 @@ class _SerialLink:
         self._baudrate = baudrate
         self._timeout = timeout
         self._serial = None
+        self._rx_buffer = bytearray()
 
     def connect(self) -> None:
         import serial
@@ -73,7 +74,10 @@ class _SerialLink:
             parity=serial.PARITY_NONE,
             stopbits=serial.STOPBITS_ONE,
             bytesize=serial.EIGHTBITS,
+            exclusive=True,
+            write_timeout=0.1,
         )
+        self._rx_buffer.clear()
         logger.info("Ruiyan serial opened: %s", self._port)
 
     def disconnect(self) -> None:
@@ -95,36 +99,74 @@ class _SerialLink:
 
         frame = struct.pack(
             "<B B B 2B 3H 1B",
-            0xA5, motor_id, 0x00, 0x08, instruction,
-            position, velocity, current, 0x00,
+            0xA5,
+            motor_id,
+            0x00,
+            0x08,
+            instruction,
+            position,
+            velocity,
+            current,
+            0x00,
         )
         checksum = sum(frame) & 0xFF
         frame = struct.pack(
             "<B B B 2B 3H 1B 1B",
-            0xA5, motor_id, 0x00, 0x08, instruction,
-            position, velocity, current, 0x00, checksum,
+            0xA5,
+            motor_id,
+            0x00,
+            0x08,
+            instruction,
+            position,
+            velocity,
+            current,
+            0x00,
+            checksum,
         )
-        self._serial.write(frame)
+        written = self._serial.write(frame)
+        if written != len(frame):
+            raise IOError(f"Short Ruiyan serial write: {written}/{len(frame)}")
 
     def read_responses(self, num_motors: int) -> list[Optional[_FingerStatus]]:
-        """Read ``num_motors`` response frames (13 bytes each)."""
-        raw = self._serial.read(13 * num_motors)
-        if raw is None or len(raw) != 13 * num_motors:
-            return [None] * num_motors
+        """Parse a byte stream, retaining partial frames across serial reads.
 
-        results: list[Optional[_FingerStatus]] = []
-        for i in range(num_motors):
-            chunk = raw[i * 13 : (i + 1) * 13]
-            parsed = self._parse_frame(chunk)
-            results.append(parsed)
+        A rejected candidate advances by one byte so a valid frame embedded
+        after corruption can still be recovered. The pending tail is <13 bytes.
+        """
+        raw = self._serial.read(13 * num_motors)
+        self._rx_buffer.extend(raw)
+        results = []
+        while self._rx_buffer:
+            header = self._rx_buffer.find(b"\xa5")
+            if header < 0:
+                self._rx_buffer.clear()
+                break
+            del self._rx_buffer[:header]
+            if len(self._rx_buffer) < 13:
+                break
+            parsed = self._parse_frame(bytes(self._rx_buffer[:13]))
+            if parsed is None:
+                del self._rx_buffer[0]
+            else:
+                results.append(parsed)
+                del self._rx_buffer[:13]
         return results
 
     @staticmethod
     def _parse_frame(raw: bytes) -> Optional[_FingerStatus]:
-        if len(raw) < 13:
+        if len(raw) != 13:
             return None
         header, motor_id = struct.unpack("<BB", raw[:2])
-        if header != 0xA5:
+        if (
+            header != 0xA5
+            or raw[2:4] != b"\x01\x08"
+            or raw[4]
+            not in (
+                _InstructionType.READ_MOTOR_INFO,
+                _InstructionType.CTRL_POSITION_VEL_CUR,
+            )
+            or (sum(raw[:-1]) & 0xFF) != raw[-1]
+        ):
             return None
         data_u64 = struct.unpack("<Q", raw[4:12])[0]
         status = (data_u64 >> 8) & 0xFF
@@ -159,17 +201,18 @@ class RuiyanHandDriver:
         default_velocity: Default command velocity for all motors.
         default_current: Default command current for all motors.
         default_state: Default hand state used during ``reset()``.
+        command_interval_s: Delay after each motor write, for paced serial control.
     """
 
     NUM_DOFS = 6
     _POS_RAW_SCALE = 4096  # raw → normalised: pos / 4095
     FINGER_NAMES = [
         "thumb_rotation",  # thumb rotation
-        "thumb_bend",      # thumb bend
-        "index",           # index finger
-        "middle",          # middle finger
-        "ring",            # ring finger
-        "pinky",           # pinky finger
+        "thumb_bend",  # thumb bend
+        "index",  # index finger
+        "middle",  # middle finger
+        "ring",  # ring finger
+        "pinky",  # pinky finger
     ]
 
     def __init__(
@@ -180,7 +223,11 @@ class RuiyanHandDriver:
         default_velocity: int = 2000,
         default_current: int = 800,
         default_state: Optional[list[float]] = None,
+        command_interval_s: float = 0.001,
     ):
+        if not np.isfinite(command_interval_s) or command_interval_s < 0:
+            raise ValueError("command_interval_s must be finite and nonnegative")
+        self._command_interval_s = command_interval_s
         self._port = port
         self._baudrate = baudrate
         self._motor_ids = list(motor_ids)
@@ -198,6 +245,9 @@ class RuiyanHandDriver:
         self._lock = threading.Lock()
         self._target_positions = np.zeros(self.NUM_DOFS, dtype=np.float64)
         self._current_positions = np.zeros(self.NUM_DOFS, dtype=np.float64)
+        self._motor_feedback_ns = np.zeros(self.NUM_DOFS, dtype=np.int64)
+        self._feedback_timestamp = 0.0
+        self._missing_motor_ids = set(self._motor_ids)
         self._current_velocities = np.zeros(self.NUM_DOFS, dtype=np.float64)
         self._current_currents = np.zeros(self.NUM_DOFS, dtype=np.float64)
         self._current_statuses = np.zeros(self.NUM_DOFS, dtype=np.int32)
@@ -210,14 +260,11 @@ class RuiyanHandDriver:
 
     def initialize(self) -> None:
         """Open the serial port and start the background control loop."""
-        self._link = _SerialLink(
-            port=self._port, baudrate=self._baudrate
-        )
+        self._link = _SerialLink(port=self._port, baudrate=self._baudrate)
         self._link.connect()
         self._start_loop()
         logger.info(
-            f"RuiyanHandDriver initialised on {self._port} "
-            f"(baudrate={self._baudrate})."
+            f"RuiyanHandDriver initialised on {self._port} (baudrate={self._baudrate})."
         )
 
     def shutdown(self) -> None:
@@ -238,9 +285,29 @@ class RuiyanHandDriver:
             return self._current_positions.copy()
 
     def get_detailed_state(self) -> dict:
-        """Return detailed per-motor diagnostic information."""
+        """Return per-motor feedback, valid while every motor is <=0.5 s old.
+
+        Freshness uses monotonic time and survives partial serial reads.
+        ``missing_motor_ids`` describes only the latest poll; it is not a
+        fault unless that motor has never replied or exceeds the age limit.
+        """
         with self._lock:
+            now_ns = time.monotonic_ns()
+            ages = [
+                None if stamp == 0 else (now_ns - int(stamp)) / 1e9
+                for stamp in self._motor_feedback_ns
+            ]
+            stale_ids = [
+                motor_id
+                for motor_id, age in zip(self._motor_ids, ages)
+                if age is None or age > 0.5
+            ]
             return {
+                "feedback_timestamp": self._feedback_timestamp,
+                "feedback_age_s_by_motor": ages,
+                "feedback_valid": not stale_ids,
+                "stale_motor_ids": stale_ids,
+                "missing_motor_ids": sorted(self._missing_motor_ids),
                 "finger_names": list(self.FINGER_NAMES),
                 "positions": self._current_positions.copy().tolist(),
                 "velocities": self._current_velocities.copy().tolist(),
@@ -320,37 +387,36 @@ class RuiyanHandDriver:
         self._send_targets(targets)
         responses = self._link.read_responses(len(self._motor_ids))
 
-        positions = []
-        velocities = []
-        currents = []
-        statuses = []
+        index_by_id = {motor_id: i for i, motor_id in enumerate(self._motor_ids)}
+        received = {}
         for resp in responses:
-            if resp is not None:
-                positions.append(resp.position / 4095.0)
-                velocities.append(float(resp.velocity))
-                currents.append(float(resp.current))
-                statuses.append(int(resp.status))
-            else:
-                positions.append(None)
-                velocities.append(None)
-                currents.append(None)
-                statuses.append(None)
+            if resp is None or resp.motor_id not in index_by_id:
+                continue
+            try:
+                position = float(resp.position) / 4095.0
+            except (TypeError, ValueError):
+                continue
+            if not np.isfinite(position):
+                continue
+            # Match infra: the last valid response for a repeated ID wins.
+            received[resp.motor_id] = (position, resp)
 
-        # Only update if we got valid readings for all motors
-        if all(p is not None for p in positions):
-            with self._lock:
-                self._current_positions = np.array(
-                    positions, dtype=np.float64
-                )
-                self._current_velocities = np.array(
-                    velocities, dtype=np.float64
-                )
-                self._current_currents = np.array(
-                    currents, dtype=np.float64
-                )
-                self._current_statuses = np.array(
-                    statuses, dtype=np.int32
-                )
+        with self._lock:
+            self._missing_motor_ids = set(self._motor_ids) - received.keys()
+            if not received:
+                return
+            # Preserve missing positions; missing velocity/current default to zero
+            # as in infra's read_joint_state(). Never use arrival order as joint order.
+            self._current_velocities.fill(0)
+            self._current_currents.fill(0)
+            for motor_id, (position, resp) in received.items():
+                index = index_by_id[motor_id]
+                self._motor_feedback_ns[index] = time.monotonic_ns()
+                self._current_positions[index] = position
+                self._current_velocities[index] = float(resp.velocity)
+                self._current_currents[index] = float(resp.current)
+                self._current_statuses[index] = int(resp.status)
+            self._feedback_timestamp = time.time()
 
     def _send_targets(self, targets: np.ndarray) -> None:
         """Write target positions to all motors."""
@@ -363,3 +429,5 @@ class RuiyanHandDriver:
                 velocity=self._default_velocity,
                 current=self._default_current,
             )
+            if self._command_interval_s:
+                time.sleep(self._command_interval_s)
