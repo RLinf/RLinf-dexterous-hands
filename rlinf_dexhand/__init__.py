@@ -19,4 +19,7 @@ Sub-packages::
     from rlinf_dexhand.ruiyan import RuiyanHandDriver
     from rlinf_dexhand.aoyi import AoyiHandDriver
     from rlinf_dexhand.glove import GloveExpert
+    from rlinf_dexhand.pipeline import TeleopPipeline, load_config
 """
+
+__version__ = "0.2.0"
